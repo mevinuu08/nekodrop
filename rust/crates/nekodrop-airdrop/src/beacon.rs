@@ -365,12 +365,18 @@ fn start(
 #[cfg(target_os = "linux")]
 mod bluez {
     use super::*;
+    use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
     use zbus::blocking::connection::{Builder, Connection};
+    use zbus::export::futures_core::Stream;
     use zbus::fdo::ManagedObjects;
+    use zbus::message::{Message, Type};
     use zbus::names::OwnedInterfaceName;
     use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+    use zbus::{MatchRule, MessageStream};
 
     const APPLE_COMPANY_ID: u16 = 0x004C;
     const SERVICE: &str = "org.bluez";
@@ -416,16 +422,19 @@ mod bluez {
 
     struct Bluez {
         bus: Connection,
-        /// The unique name of the bluetoothd that took the advertisement. A
-        /// restarted one has another name, so calls to the old one fail.
+        /// The unique name of the bluetoothd that took the advertisement.
         owner: String,
         adapter: String,
         released: Arc<AtomicBool>,
+        signals: RefCell<[MessageStream; 2]>,
     }
 
     impl Publisher for Bluez {
         fn started(&self) -> bool {
-            !self.released.load(Ordering::Acquire) && self.powered().unwrap_or(false)
+            if self.lost() {
+                self.released.store(true, Ordering::Release);
+            }
+            !self.released.load(Ordering::Acquire)
         }
 
         fn stop(&self) {
@@ -438,13 +447,58 @@ mod bluez {
     }
 
     impl Bluez {
-        fn powered(&self) -> zbus::Result<bool> {
-            let reply = self.bus.call_method(Some(self.owner.as_str()), self.adapter.as_str(),
-                Some("org.freedesktop.DBus.Properties"), "Get", &(ADAPTER, "Powered"))?;
-            let body = reply.body();
-            let value: OwnedValue = body.deserialize()?;
-            Ok(bool::try_from(value)?)
+        /// Whether a signal since the last look ended the advertisement. Takes
+        /// what has arrived and never waits, so an idle beacon makes no calls.
+        fn lost(&self) -> bool {
+            let mut cx = Context::from_waker(Waker::noop());
+            for signals in self.signals.borrow_mut().iter_mut() {
+                loop {
+                    match Pin::new(&mut *signals).poll_next(&mut cx) {
+                        Poll::Ready(Some(Ok(signal))) if !self.ends(&signal) => {}
+                        // The bus connection is gone, or this signal ends it.
+                        Poll::Ready(_) => return true,
+                        Poll::Pending => break,
+                    }
+                }
+            }
+            false
         }
+
+        /// A bluetoothd that crashed or restarted, or an adapter switched off.
+        /// The advertisement does not return with the power, not even when it
+        /// comes straight back, and bluetoothd does not call Release for it.
+        fn ends(&self, signal: &Message) -> bool {
+            let body = signal.body();
+            if let Ok((_, old_owner, _)) = body.deserialize::<(&str, &str, &str)>() {
+                return old_owner == self.owner;
+            }
+            signal.header().path().is_some_and(|p| p.as_str() == self.adapter)
+                && body.deserialize::<(&str, HashMap<&str, OwnedValue>, Vec<&str>)>().is_ok_and(|(_, changed, _)| {
+                    changed.get("Powered").is_some_and(|v| matches!(bool::try_from(v), Ok(false)))
+                })
+        }
+    }
+
+    /// Subscribed before the adapter is read, so no change falls in between.
+    fn signals(bus: &Connection) -> zbus::Result<[MessageStream; 2]> {
+        let owner = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender("org.freedesktop.DBus")?
+            .interface("org.freedesktop.DBus")?
+            .member("NameOwnerChanged")?
+            .arg(0, SERVICE)?
+            .build();
+        let adapter = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(SERVICE)?
+            .interface("org.freedesktop.DBus.Properties")?
+            .member("PropertiesChanged")?
+            .arg(0, ADAPTER)?
+            .build();
+        zbus::block_on(async {
+            Ok([MessageStream::for_match_rule(owner, bus.inner(), None).await?,
+                MessageStream::for_match_rule(adapter, bus.inner(), None).await?])
+        })
     }
 
     fn interface<'a>(
@@ -490,8 +544,8 @@ mod bluez {
             .method_timeout(START_WAIT)
             .serve_at(ADVERT_PATH, Advert { data, released: released.clone() })?
             .build()?;
-        match register(&bus) {
-            Ok((owner, adapter)) => Ok(Bluez { bus, owner, adapter, released }),
+        match signals(&bus).and_then(|s| Ok((s, register(&bus)?))) {
+            Ok((signals, (owner, adapter))) => Ok(Bluez { bus, owner, adapter, released, signals: RefCell::new(signals) }),
             Err(e) => {
                 // Also takes back a registration that only timed out.
                 let _ = bus.close();
@@ -515,11 +569,16 @@ mod bluez {
                     }
                     return Ok(Box::new(p));
                 }
-                // `acquire` waits a limited time: do not repeat calls that time out.
-                Err(e) if attempt == START_TRIES || begun.elapsed() >= START_WAIT => {
-                    return Err(format!("Bluetooth did not start advertising: {e} (tries: {attempt})"));
+                Err(e) => {
+                    let said = format!("Bluetooth did not start advertising: {e} (tries: {attempt})");
+                    // Bluetooth off or no room: a second later it is the same, and
+                    // the caller tries again anyway. It also waits a limited time,
+                    // so do not repeat calls that time out.
+                    let settled = matches!(e, zbus::Error::Failure(_)) || waits_for_room(&said);
+                    if settled || attempt == START_TRIES || begun.elapsed() >= START_WAIT {
+                        return Err(said);
+                    }
                 }
-                Err(_) => {}
             }
             attempt += 1;
             std::thread::sleep(Duration::from_secs(1));

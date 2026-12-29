@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use zbus::blocking::connection::{Builder, Connection};
 use zbus::message::Header;
 use zbus::zvariant::{ObjectPath, OwnedValue};
 
@@ -100,14 +101,43 @@ impl Manager {
     }
 }
 
-struct Adapter(Arc<Mutex<bool>>);
+#[derive(Default)]
+struct Power {
+    on: bool,
+    reads: usize,
+}
+
+struct Adapter(Arc<Mutex<Power>>);
 
 #[zbus::interface(name = "org.bluez.Adapter1")]
 impl Adapter {
     #[zbus(property)]
     fn powered(&self) -> bool {
-        *self.0.lock().unwrap()
+        let mut power = self.0.lock().unwrap();
+        power.reads += 1;
+        power.on
     }
+}
+
+fn bluetoothd(air: &Arc<Mutex<Air>>, power: &Arc<Mutex<Power>>) -> Connection {
+    Builder::system()
+        .unwrap()
+        .serve_at("/", zbus::fdo::ObjectManager)
+        .unwrap()
+        .serve_at(HCI, Adapter(power.clone()))
+        .unwrap()
+        .serve_at(HCI, Manager(air.clone()))
+        .unwrap()
+        .name("org.bluez")
+        .unwrap()
+        .build()
+        .unwrap()
+}
+
+fn switch(bluetoothd: &Connection, power: &Arc<Mutex<Power>>, on: bool) {
+    power.lock().unwrap().on = on;
+    let adapter = bluetoothd.object_server().interface::<_, Adapter>(HCI).unwrap();
+    zbus::block_on(adapter.get().powered_changed(adapter.signal_emitter())).unwrap();
 }
 
 fn until(what: &str, done: impl Fn() -> bool) {
@@ -126,19 +156,10 @@ fn the_beacon_follows_bluez() {
     std::env::remove_var("NEKODROP_BEACON_STANDBY_S");
 
     let air = Arc::new(Mutex::new(Air::default()));
-    let power = Arc::new(Mutex::new(true));
-    let bluetoothd = zbus::blocking::connection::Builder::system()
-        .unwrap()
-        .serve_at("/", zbus::fdo::ObjectManager)
-        .unwrap()
-        .serve_at(HCI, Adapter(power.clone()))
-        .unwrap()
-        .serve_at(HCI, Manager(air.clone()))
-        .unwrap()
-        .name("org.bluez")
-        .unwrap()
-        .build()
-        .unwrap();
+    let power = Arc::new(Mutex::new(Power { on: true, reads: 0 }));
+    let daemon = bluetoothd(&air, &power);
+    // The stand-in reads its own properties while it sets up.
+    power.lock().unwrap().reads = 0;
     let on_air = || air.lock().unwrap().active.len();
     let starts = || air.lock().unwrap().properties.len();
 
@@ -172,24 +193,42 @@ fn the_beacon_follows_bluez() {
     assert_eq!((on_air(), starts()), (0, 2));
     assert!(beacon.hold(false));
     until("a start after the hold", || on_air() == 1);
+    // Seconds on the air cost bluetoothd nothing: one look at the adapter a start.
+    assert_eq!(power.lock().unwrap().reads, starts());
 
     // bluetoothd dropped it: the beacon notices and comes back.
     let (owner, path) = air.lock().unwrap().active.pop().unwrap();
-    bluetoothd.call_method(Some(owner.as_str()), path.as_str(), Some(ADVERT), "Release", &()).unwrap();
+    daemon.call_method(Some(owner.as_str()), path.as_str(), Some(ADVERT), "Release", &()).unwrap();
     until("a start after a release", || on_air() == 1);
+
+    // Off and straight on again, between two looks of the beacon.
+    air.lock().unwrap().active.clear();
+    switch(&daemon, &power, false);
+    switch(&daemon, &power, true);
+    until("a start after a power cycle", || on_air() == 1);
+
+    // bluetoothd crashed and a new one took over.
+    daemon.close().unwrap();
+    air.lock().unwrap().active.clear();
+    let daemon = bluetoothd(&air, &power);
+    until("a start with the new bluetoothd", || on_air() == 1);
+    assert_eq!(starts(), 6);
 
     drop(beacon);
     assert_eq!(on_air(), 0);
 
     // No room for another advertisement: say so, so the client can make room.
     air.lock().unwrap().full = true;
+    let asked = Instant::now();
     let refused = Beacon::acquire(true);
     assert!(!refused.on && waits_for_room(&refused.said), "{}", refused.said);
     air.lock().unwrap().full = false;
 
-    *power.lock().unwrap() = false;
+    switch(&daemon, &power, false);
     let off = Beacon::acquire(true);
     assert!(!off.on && off.said.contains("Bluetooth is turned off"), "{}", off.said);
     assert!(!waits_for_room(&off.said));
+    // Neither changes within a second, so neither is tried again here.
+    assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
     assert_eq!(on_air(), 0);
 }
