@@ -71,8 +71,17 @@ pub fn self_signed(keys_dir: &Path) -> Result<Chain, IdentityError> {
         .self_signed(&kp)
         .map_err(|e| IdentityError(e.to_string()))?;
     std::fs::write(&cert_path, cert.pem()).map_err(|e| IdentityError(e.to_string()))?;
-    std::fs::write(&key_path, pem.as_bytes()).map_err(|e| IdentityError(e.to_string()))?;
+    write_key(&key_path, pem.as_bytes()).map_err(|e| IdentityError(e.to_string()))?;
     Ok((vec![cert.der().clone()], PrivateKeyDer::Pkcs8(pkcs8)))
+}
+
+/// On Unix the home folder may be open to other users, so the key is not.
+fn write_key(path: &Path, pem: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(path)?, pem)
 }
 
 #[cfg(windows)]
@@ -828,6 +837,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (certs1, _) = self_signed(&dir).unwrap();
         assert_eq!(certs1.len(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(KEY)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let (certs2, _) = load_pem(&dir.join(CERTIFICATE), &dir.join(KEY)).unwrap();
         assert_eq!(certs1, certs2);
         assert!(server_config(&dir).is_ok());
