@@ -39,29 +39,19 @@ struct Args {
     trace: bool,
 }
 
-/// Shells set HOSTNAME without exporting it, so programs rarely see it.
-#[cfg(unix)]
-fn system_host_name() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer outlives the call; its last byte is never written.
-    let status = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
-    let name = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?;
-    (status == 0 && !name.is_empty()).then(|| name.to_string())
-}
-
-#[cfg(not(unix))]
-fn system_host_name() -> Option<String> {
-    None
-}
-
+/// Nearby devices see this name. On Windows it is the computer's name; elsewhere
+/// the host name is not shown to them unless the user passes it with `--name`.
 fn default_host_name() -> String {
-    let raw = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .or_else(system_host_name)
-        .unwrap_or_else(|| "nekodrop".into());
-    let head = raw.split('.').next().unwrap_or("nekodrop");
-    valid_name(head).unwrap_or_else(|_| "nekodrop".into())
+    #[cfg(not(windows))]
+    return "nekodrop".into();
+    #[cfg(windows)]
+    {
+        let raw = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "nekodrop".into());
+        let head = raw.split('.').next().unwrap_or("nekodrop");
+        valid_name(head).unwrap_or_else(|_| "nekodrop".into())
+    }
 }
 
 fn parse_int_auto(text: &str) -> Result<u32, String> {
