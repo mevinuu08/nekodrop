@@ -8,7 +8,7 @@ Only the engine, `rust/crates/nekodrop-airdrop`, runs on Linux: a program withou
 | Bluetooth wake-up | WinRT | BlueZ over D-Bus |
 | AirDrop itself | this engine | the same engine |
 
-> **No transfer with a real iPhone, iPad or Mac has been confirmed on Linux yet.** See [what is untested](#what-is-untested).
+> **No transfer with a real iPhone, iPad or Mac has been confirmed on Linux yet**, so no device or Wi-Fi card is listed as supported. See [what has been checked](#what-has-been-checked).
 
 ## Check the Wi-Fi card first
 
@@ -50,6 +50,8 @@ Start the engine in another terminal, without `sudo`:
 NEKODROP_BLE_STANDBY=1 rust/target/release/nekodrop-airdrop --keys ~/.local/share/nekodrop/keys --outdir ~/Downloads
 ```
 
+Other devices see the name `nekodrop`. The computer's own name is never used by itself: add `--name "My laptop"` to choose one.
+
 `{"event":"link","up":true}` means it found `awdl0`. On the iPhone, set AirDrop to *Everyone for 10 Minutes*. Then type commands, one per line:
 
 ```json
@@ -71,11 +73,23 @@ The `looking` event has the reason in `why`:
 
 Older BlueZ versions ignore the requested 100 ms advertising interval and use the kernel's 1.28 s, so a phone may take longer to appear.
 
-## What is untested
+## What has been checked
 
-- Any transfer with an Apple device, and OWL together with this engine.
-- The beacon on a real Bluetooth adapter. The test uses a stand-in for `bluetoothd`.
+### On one computer, without a radio
+
+These run in CI on Ubuntu. They show that the engine works on Linux, not that it works with an Apple device:
+
+- `cargo test --manifest-path rust/Cargo.toml -p nekodrop-airdrop` (needs `dbus-daemon`) runs the beacon against a stand-in for `bluetoothd`: no adapter, Bluetooth off, a failed start and its clean-up, and an engine that is killed and started again.
+- `python3 scripts/test-airdrop-loopback.py rust/target/debug/nekodrop-airdrop` sends files between two engines over `::1` and compares hashes.
+
+### With a real device
+
+Nothing yet. Still open:
+
+- Any transfer with an iPhone, iPad or Mac, in either direction.
+- OWL together with this engine.
+- The beacon on a real Bluetooth adapter.
 - Whether iPhones accept the engine's own ECDSA certificate.
 - Apple ID (Contacts Only) identities.
 
-`cargo test -p nekodrop-airdrop` needs `dbus-daemon`. `scripts/test-airdrop-loopback.py <engine>` sends files between two engines on one computer and compares hashes.
+If you try it, please report the Wi-Fi card, the Bluetooth adapter, the distribution, the BlueZ version, the device and its OS version, and which direction worked.
