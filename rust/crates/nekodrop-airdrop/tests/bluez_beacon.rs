@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! The Linux beacon against a stand-in for bluetoothd on a private D-Bus: no
 //! adapter, no root, and the machine's own Bluetooth stays untouched. Needs
-//! `dbus-daemon` (package `dbus`). One test, because the bus address is a
-//! process-wide environment variable and so is the beacon.
+//! `dbus-daemon` (package `dbus`). The beacon is one per process, so one test
+//! covers it here and the other one runs the engine as its own process.
 #![cfg(target_os = "linux")]
 use nekodrop_airdrop::beacon::{waits_for_room, Beacon, GAP};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::io::Write;
+use std::net::{Ipv6Addr, TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,6 +45,8 @@ struct Air {
     active: Vec<(String, String)>,
     properties: Vec<HashMap<String, OwnedValue>>,
     full: bool,
+    /// Fails after the advertisement went on the air.
+    broken: bool,
 }
 
 #[derive(Debug, zbus::DBusError)]
@@ -49,6 +54,7 @@ struct Air {
 enum BluezError {
     #[zbus(error)]
     ZBus(zbus::Error),
+    Failed(String),
     NotPermitted(String),
     DoesNotExist(String),
 }
@@ -77,6 +83,9 @@ impl Manager {
         let mut air = self.0.lock().unwrap();
         air.active.push((owner, advertisement.to_string()));
         air.properties.push(properties);
+        if air.broken {
+            return Err(BluezError::Failed("Failed to register advertisement".into()));
+        }
         Ok(())
     }
 
@@ -119,8 +128,8 @@ impl Adapter {
     }
 }
 
-fn bluetoothd(air: &Arc<Mutex<Air>>, power: &Arc<Mutex<Power>>) -> Connection {
-    Builder::system()
+fn bluetoothd(address: &str, air: &Arc<Mutex<Air>>, power: &Arc<Mutex<Power>>) -> Connection {
+    Builder::address(address)
         .unwrap()
         .serve_at("/", zbus::fdo::ObjectManager)
         .unwrap()
@@ -140,6 +149,14 @@ fn switch(bluetoothd: &Connection, power: &Arc<Mutex<Power>>, on: bool) {
     zbus::block_on(adapter.get().powered_changed(adapter.signal_emitter())).unwrap();
 }
 
+/// Like bluetoothd, which drops the advertisements of a client that left the bus.
+fn count_on_air(bluetoothd: &Connection, air: &Arc<Mutex<Air>>) -> usize {
+    let bus = zbus::blocking::fdo::DBusProxy::new(bluetoothd).unwrap();
+    let mut air = air.lock().unwrap();
+    air.active.retain(|(owner, _)| bus.name_has_owner(owner.as_str().try_into().unwrap()).unwrap());
+    air.active.len()
+}
+
 fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + GAP + Duration::from_secs(5);
     while !done() {
@@ -157,7 +174,7 @@ fn the_beacon_follows_bluez() {
 
     let air = Arc::new(Mutex::new(Air::default()));
     let power = Arc::new(Mutex::new(Power { on: true, reads: 0 }));
-    let daemon = bluetoothd(&air, &power);
+    let daemon = bluetoothd(&address, &air, &power);
     // The stand-in reads its own properties while it sets up.
     power.lock().unwrap().reads = 0;
     let on_air = || air.lock().unwrap().active.len();
@@ -210,7 +227,7 @@ fn the_beacon_follows_bluez() {
     // bluetoothd crashed and a new one took over.
     daemon.close().unwrap();
     air.lock().unwrap().active.clear();
-    let daemon = bluetoothd(&air, &power);
+    let daemon = bluetoothd(&address, &air, &power);
     until("a start with the new bluetoothd", || on_air() == 1);
     assert_eq!(starts(), 6);
 
@@ -231,4 +248,109 @@ fn the_beacon_follows_bluez() {
     // Neither changes within a second, so neither is tried again here.
     assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
     assert_eq!(on_air(), 0);
+    switch(&daemon, &power, true);
+
+    // Every try got on the air and then failed: none of them stays there.
+    let before = starts();
+    air.lock().unwrap().broken = true;
+    let failed = Beacon::acquire(true);
+    assert!(!failed.on && failed.said.contains("org.bluez.Error.Failed"), "{}", failed.said);
+    assert_eq!((starts() - before, on_air()), (3, 3));
+    until("clean-up after a failed start", || count_on_air(&daemon, &air) == 0);
+    air.lock().unwrap().broken = false;
+    let again = Beacon::acquire(true);
+    assert!(again.on, "{}", again.said);
+    drop(again);
+    assert_eq!(on_air(), 0);
+
+    // bluetoothd without an adapter, then no bluetoothd at all.
+    daemon.object_server().remove::<Manager, _>(HCI).unwrap();
+    daemon.object_server().remove::<Adapter, _>(HCI).unwrap();
+    let none = Beacon::acquire(true);
+    assert!(!none.on && none.said.contains("no Bluetooth adapter"), "{}", none.said);
+    daemon.close().unwrap();
+    let nobody = Beacon::acquire(true);
+    assert!(!nobody.on && nobody.said.contains("ServiceUnknown"), "{}", nobody.said);
+}
+
+struct Engine {
+    child: Child,
+    events: BufReader<std::process::ChildStdout>,
+}
+
+impl Engine {
+    fn start(address: &str, port: u16, folder: &Path) -> Engine {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nekodrop-airdrop"))
+            .args(["--loopback", "--port", &port.to_string()])
+            .arg("--keys").arg(folder.join("keys"))
+            .arg("--outdir").arg(folder)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", address)
+            .env("NEKODROP_BLE_STANDBY", "1")
+            .env("HOSTNAME", "a-private-host-name")
+            .env_remove("NEKODROP_IDENTITY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let events = BufReader::new(child.stdout.take().unwrap());
+        Engine { child, events }
+    }
+
+    fn event(&mut self, name: &str) -> serde_json::Value {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(self.events.read_line(&mut line).unwrap() > 0, "the engine ended before {name:?}");
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if event["event"] == name {
+                return event;
+            }
+        }
+    }
+
+    fn quit(&mut self) {
+        writeln!(self.child.stdin.as_mut().unwrap(), r#"{{"do":"quit"}}"#).unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_restarted_engine_is_back_on_the_air_and_on_its_port() {
+    let (_bus, address) = private_bus();
+    let folder = std::env::temp_dir().join(format!("nekodrop-bluez-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let port = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap().local_addr().unwrap().port();
+
+    // Without any Bluetooth the engine still receives, and shows a neutral name.
+    let mut engine = Engine::start(&address, port, &folder);
+    assert_eq!(engine.event("ready")["name"], "nekodrop");
+    assert_eq!(engine.event("receiving")["port"], port);
+    engine.quit();
+
+    let air = Arc::new(Mutex::new(Air::default()));
+    let power = Arc::new(Mutex::new(Power { on: true, reads: 0 }));
+    let daemon = bluetoothd(&address, &air, &power);
+    let mut engine = Engine::start(&address, port, &folder);
+    assert_eq!(engine.event("receiving")["port"], port);
+    until("the first engine's beacon", || count_on_air(&daemon, &air) == 1);
+
+    // Killed with a connection open: nothing of it is left behind.
+    let _client = TcpStream::connect((Ipv6Addr::LOCALHOST, port)).unwrap();
+    engine.child.kill().unwrap();
+    engine.child.wait().unwrap();
+    until("silence after the engine was killed", || count_on_air(&daemon, &air) == 0);
+
+    let mut engine = Engine::start(&address, port, &folder);
+    assert_eq!(engine.event("receiving")["port"], port);
+    until("the restarted engine's beacon", || count_on_air(&daemon, &air) == 1);
+    engine.quit();
+    until("silence after quitting", || count_on_air(&daemon, &air) == 0);
+    std::fs::remove_dir_all(&folder).unwrap();
 }
