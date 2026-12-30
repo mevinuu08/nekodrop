@@ -76,12 +76,22 @@ pub fn self_signed(keys_dir: &Path) -> Result<Chain, IdentityError> {
     Ok((vec![cert.der().clone()], PrivateKeyDer::Pkcs8(pkcs8)))
 }
 
-/// On Unix the home folder may be open to other users, so the key is not.
+/// On Unix the home folder may be open to other users, so the key is not. An old
+/// key file is replaced, not reused: it may have wider permissions, or be open in
+/// another program.
 fn write_key(path: &Path, pem: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true);
+    #[cfg(not(unix))]
+    options.create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        std::os::unix::fs::OpenOptionsExt::mode(options.create_new(true), 0o600);
+    }
     std::io::Write::write_all(&mut options.open(path)?, pem)
 }
 
@@ -842,6 +852,37 @@ mod tests {
         let (certs2, _) = load_pem(&dir.join(CERTIFICATE), &dir.join(KEY)).unwrap();
         assert_eq!(certs1, certs2);
         assert!(server_config(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_regenerated_key_is_private_whatever_was_there() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("nd-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join(CERTIFICATE), dir.join(KEY));
+        for stale_cert in [None, Some("not a certificate")] {
+            let _ = std::fs::remove_file(&cert);
+            if let Some(text) = stale_cert {
+                std::fs::write(&cert, text).unwrap();
+            }
+            std::fs::write(&key, "stale").unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let mut reader = std::fs::File::open(&key).unwrap();
+
+            let (certs, _) = self_signed(&dir).unwrap();
+            assert_eq!(load_pem(&cert, &key).unwrap().0, certs);
+            assert_eq!(std::fs::metadata(&key).unwrap().permissions().mode() & 0o777, 0o600);
+            // Nor does the new key reach a program that still has the old file open.
+            let mut seen = String::new();
+            reader.read_to_string(&mut seen).unwrap();
+            assert_eq!(seen, "stale");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
